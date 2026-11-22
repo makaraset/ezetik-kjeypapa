@@ -64,19 +64,39 @@ public class PdlIdentityVerification extends DateAudit {
 
 	private Integer httpStatus;
 
-	/** CamDigi's {@code error} field: 0 means they verified. */
+	/** CamDigi's {@code error} field: 0 means they answered, with scores to judge. */
 	private Integer sbfError;
 
 	@Column(length = 500)
 	private String sbfMessage;
 
-	/** {@link com.ezetik.kjeypapa.pdl.service.SbfCallException.Kind}, or a local reason. */
+	/**
+	 * Why this was not a pass: a
+	 * {@link com.ezetik.kjeypapa.pdl.service.SbfCallException.Kind}, one of
+	 * {@link com.ezetik.kjeypapa.pdl.service.CamDigiVerdict}'s reasons, or a
+	 * local one.
+	 */
 	@Column(length = 30)
 	private String errorKind;
 
 	/** CamDigi's reply with every long string elided, since it may echo images. */
 	@Column(columnDefinition = "text")
 	private String responseExcerpt;
+
+	// CamDigi's scores for this attempt, each from 0 to 1; null when the reply
+	// carried none. Kept as columns (migration 010) so the LPO sees them and
+	// the pass marks can be reviewed against real attempts.
+	/** How sure CamDigi is that the movements were made by a live person. */
+	private Double livenessScore;
+	/** The capture's face against the ID card image submitted. */
+	private Double faceDocumentScore;
+	/** The capture's face against the one the national registry holds. */
+	private Double faceMoiScore;
+	/** The details typed in against the registry's; 1 when every field matches. */
+	private Double infoScore;
+	/** The names of the fields CamDigi says do not match, comma-separated. */
+	@Column(length = 255)
+	private String incorrectFields;
 
 	private Integer latencyMs;
 	private Integer livenessBytes;

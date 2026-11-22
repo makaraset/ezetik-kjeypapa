@@ -29,10 +29,13 @@ public interface PdlIdentityVerificationRepository extends JpaRepository<PdlIden
 	 * Attempts since {@code since} that may have reached CamDigi, and so may
 	 * have been charged. One that never left us — no connection, no token, no
 	 * doneBy — costs nothing, and must not use up the customer's attempts.
+	 * Nor does one CamDigi turned away before doing any work: SBF's quota used
+	 * up, or a calling address not on CamDigi's list.
 	 */
 	@Query("select count(v) from PdlIdentityVerification v where v.accountRequestId = :id"
 			+ " and v.submittedAt > :since"
-			+ " and (v.errorKind is null or v.errorKind not in ('UNREACHABLE', 'NOT_CONFIGURED', 'NOT_ELIGIBLE'))")
+			+ " and (v.errorKind is null or v.errorKind not in"
+			+ " ('UNREACHABLE', 'NOT_CONFIGURED', 'NOT_ELIGIBLE', 'QUOTA', 'IP_NOT_ALLOWED'))")
 	long countChargeableSince(@Param("id") Integer accountRequestId, @Param("since") Instant since);
 
 	/**

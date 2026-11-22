@@ -9,6 +9,7 @@ import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
@@ -27,6 +28,7 @@ import com.ezetik.kjeypapa.pdl.model.PdlPersonalInfo;
 import com.ezetik.kjeypapa.pdl.payload.IdentityVerificationSummary;
 import com.ezetik.kjeypapa.pdl.payload.LivenessChallengeResponse;
 import com.ezetik.kjeypapa.pdl.payload.LivenessResultResponse;
+import com.ezetik.kjeypapa.pdl.payload.camdigi.CamDigiAction;
 import com.ezetik.kjeypapa.pdl.payload.camdigi.CamDigiLivenessRequest;
 import com.ezetik.kjeypapa.pdl.repository.PdlAccountRequestRepository;
 import com.ezetik.kjeypapa.pdl.repository.PdlIdentityVerificationRepository;
@@ -57,10 +59,18 @@ import com.fasterxml.jackson.databind.JsonNode;
  * held open across a CamDigi call that may take tens of seconds. Each
  * repository call is its own transaction; {@code claim} makes a submit atomic.
  *
- * <p>Off by default. What {@code liveness} must contain, the action names, the
- * {@code userInfo} formats and what {@code data} means are all undocumented —
- * see the questions to SBF in the PDL plan — so {@link #classify} is a
- * placeholder, and nothing may approve on its say-so until they answer.
+ * <p><b>What CamDigi is sent, and how its answer is read</b> (2026-11-22) follow
+ * CamDX's own document, "CamDigiKey KYC Verification API", release V2.1.0,
+ * section 2.4. The capture is a recording of the customer making the
+ * movements the challenge named; {@link CamDigiAction} holds the three
+ * CamDigi knows and its code for each. The answer carries scores from 0 to 1,
+ * which {@link CamDigiVerdict} judges against pass marks.
+ *
+ * <p>Off by default, and when switched on it still does not run until the
+ * pass marks are set: the document gives none, they are SBF's to choose, and a
+ * guessed one that is too low verifies a stranger. Not settled either: the
+ * recording's format and size limit, and whether SBF's gateway passes these
+ * fields through as they are. One real check on their UAT answers all three.
  */
 @Service
 @lombok.extern.slf4j.Slf4j
@@ -81,6 +91,13 @@ public class PdlIdentityVerificationService {
 	public static final String INVALID = "INVALID";
 	public static final String PASSED = "PASSED";
 	public static final String FAILED = "FAILED";
+	/**
+	 * CamDigi answered, and what was wrong is not the capture: the details
+	 * typed in, or the ID card photo. Another capture would be judged the
+	 * same, and may be charged again, so none is offered; the request goes to
+	 * the LPO as it stands, with CamDigi's findings beside it.
+	 */
+	public static final String REFERRED = "REFERRED";
 	public static final String ERROR = "ERROR";
 
 	private static final Duration ATTEMPT_WINDOW = Duration.ofHours(24);
@@ -97,12 +114,27 @@ public class PdlIdentityVerificationService {
 	@Value("${pdl.liveness.required-for-approval:false}")
 	private boolean requiredForApproval;
 
-	/** Comma-separated action codes to sample from; empty until SBF names them. */
-	@Value("${pdl.liveness.actions:}")
+	/** Comma-separated {@link CamDigiAction} names to draw a challenge from. */
+	@Value("${pdl.liveness.actions:TURN_LEFT,TURN_RIGHT,NOD}")
 	private String actionPool;
 
-	@Value("${pdl.liveness.actions-per-challenge:2}")
+	/** All three by default, as in CamDX's example; their order is what varies. */
+	@Value("${pdl.liveness.actions-per-challenge:3}")
 	private int actionsPerChallenge;
+
+	// The least each of CamDigi's scores must reach, from 0 to 1. No default,
+	// in the properties or here: while any is unset, no real check is run.
+	@Value("${pdl.liveness.pass.liveness-score:}")
+	private String passLiveness;
+
+	@Value("${pdl.liveness.pass.face-document-score:}")
+	private String passFaceDocument;
+
+	@Value("${pdl.liveness.pass.face-moi-score:}")
+	private String passFaceMoi;
+
+	@Value("${pdl.liveness.pass.info-score:}")
+	private String passInfo;
 
 	@Value("${pdl.liveness.challenge-ttl-seconds:600}")
 	private long challengeTtlSeconds;
@@ -150,7 +182,7 @@ public class PdlIdentityVerificationService {
 	 */
 	public ResponseEntity<Message<LivenessChallengeResponse>> challenge(String username, String password,
 			String clientIp) {
-		if (!enabled)
+		if (!active())
 			return ok(NOT_REQUIRED, "Identity verification is not required.", null);
 
 		User u = isBlank(username) ? null : users.findByUsername(username.trim());
@@ -177,6 +209,8 @@ public class PdlIdentityVerificationService {
 		}
 		if (hasPass(req.getId()))
 			return ok(ALREADY_VERIFIED, "Your identity is already verified.", null);
+		if (referred(req.getId(), pi))
+			return ok(REFERRED, REFERRED_MESSAGE, null);
 
 		Instant now = clock.instant();
 		if (inFlight(req.getId(), now))
@@ -211,10 +245,15 @@ public class PdlIdentityVerificationService {
 						(int) Math.max(0, maxAttemptsPerDay - used)));
 	}
 
-	/** Verifies one capture against the challenge it answers. */
+	/**
+	 * Verifies one capture against the challenge it answers.
+	 *
+	 * @param mirrored whether the recording shows the customer as a mirror
+	 *                 would; it decides which of CamDigi's codes each turn gets
+	 */
 	public ResponseEntity<Message<LivenessResultResponse>> submit(String challengeId, String liveness,
-			String mimeType, String clientIp) {
-		if (!enabled)
+			String mimeType, boolean mirrored, String clientIp) {
+		if (!active())
 			return result(NOT_REQUIRED, "Identity verification is not required.", 0);
 
 		Instant now = clock.instant();
@@ -249,8 +288,8 @@ public class PdlIdentityVerificationService {
 		row.setSubmittedAt(now);
 		row.setLivenessBytes(capture.length);
 		row.setClientIp(clientIp);
-		log.info("Liveness: request {} submitted {} bytes ({})", req.getId(), capture.length,
-				isBlank(mimeType) ? "type not given" : mimeType.trim());
+		log.info("Liveness: request {} submitted {} bytes ({}, {})", req.getId(), capture.length,
+				isBlank(mimeType) ? "type not given" : mimeType.trim(), mirrored ? "mirrored" : "not mirrored");
 
 		// Never "" and never a username: a username in doneBy is what produced
 		// Sambat's opaque 500s on /new-loan-application in September.
@@ -266,12 +305,22 @@ public class PdlIdentityVerificationService {
 			return finish(row, PdlIdentityVerificationStatusEnum.PASSED, null, leftAfterThis);
 		}
 
+		// active() saw them set when this call began; a null here would only
+		// mean the settings were changed under it.
+		CamDigiVerdict.PassMarks marks = passMarks();
+		if (marks == null)
+			return finish(row, PdlIdentityVerificationStatusEnum.ERROR, "NOT_CONFIGURED", leftAfterThis + 1);
+
 		PdlPersonalInfo pi = personalInfo(req);
 		byte[] nid = nidImage(pi);
 		if (nid == null || !CamDigiUserInfoMapper.missing(pi).isEmpty())
 			return finish(row, PdlIdentityVerificationStatusEnum.ERROR, "NOT_ELIGIBLE", leftAfterThis + 1);
 
-		CamDigiLivenessRequest body = new CamDigiLivenessRequest(actionsOf(row), doneBy.trim(),
+		// The app was given our names for the movements; CamDigi takes its own
+		// codes, for the turns as this recording shows them.
+		List<String> codes = CamDigiAction.codes(actionsOf(row), mirrored);
+		log.info("Liveness: request {} asked {} and sends CamDigi {}", req.getId(), row.getActions(), codes);
+		CamDigiLivenessRequest body = new CamDigiLivenessRequest(codes, doneBy.trim(),
 				Base64.getEncoder().encodeToString(nid), Base64.getEncoder().encodeToString(capture),
 				CamDigiUserInfoMapper.from(pi));
 		long t0 = System.nanoTime();
@@ -283,9 +332,16 @@ public class PdlIdentityVerificationService {
 			row.setSbfError(err.isNumber() ? err.asInt() : null);
 			row.setSbfMessage(cap(reply.path("message").asText(""), 500));
 			row.setResponseExcerpt(ResponseExcerpt.of(reply, EXCERPT_MAX_CHARS));
-			PdlIdentityVerificationStatusEnum outcome = classify(reply);
-			return finish(row, outcome, outcome == PdlIdentityVerificationStatusEnum.ERROR ? "BAD_REPLY" : null,
-					leftAfterThis);
+			CamDigiVerdict verdict = CamDigiVerdict.of(reply, marks);
+			row.setLivenessScore(verdict.livenessScore());
+			row.setFaceDocumentScore(verdict.faceDocumentScore());
+			row.setFaceMoiScore(verdict.faceMoiScore());
+			row.setInfoScore(verdict.infoScore());
+			row.setIncorrectFields(verdict.incorrectFields());
+			// A call CamDigi refused before doing any work was not charged, and
+			// is not counted against the customer.
+			return finish(row, verdict.status(), verdict.reason(),
+					verdict.charged() ? leftAfterThis : leftAfterThis + 1);
 		} catch (SbfCallException e) {
 			row.setLatencyMs(millisSince(t0));
 			row.setHttpStatus(e.getHttpStatus());
@@ -300,18 +356,64 @@ public class PdlIdentityVerificationService {
 		}
 	}
 
+	// ------------------------------------------------------------------ set-up
+
 	/**
-	 * PLACEHOLDER until SBF documents {@code data} and the error codes (plan,
-	 * SBF question 4). Fails safe: only an explicit numeric {@code error} of 0
-	 * passes; a reply with no {@code error} at all is unreadable, not a pass —
-	 * the opposite of what OCR assumes, because here a wrong "yes" verifies a
-	 * stranger.
+	 * True when the step runs at all: switched on, and either the mock or a
+	 * complete set-up. Switched on without one, it stays out of the customer's
+	 * way and says so in the log; it never runs a check it could not judge.
 	 */
-	static PdlIdentityVerificationStatusEnum classify(JsonNode reply) {
-		JsonNode err = reply == null ? null : reply.get("error");
-		if (err == null || !err.isNumber())
-			return PdlIdentityVerificationStatusEnum.ERROR;
-		return err.asInt() == 0 ? PdlIdentityVerificationStatusEnum.PASSED : PdlIdentityVerificationStatusEnum.FAILED;
+	private boolean active() {
+		return enabled && (mock || notReadyBecause() == null);
+	}
+
+	/** Why a real check cannot be run, or null when it can. */
+	String notReadyBecause() {
+		if (pool().isEmpty())
+			return "pdl.liveness.actions names no movement CamDigi knows (TURN_LEFT, TURN_RIGHT, NOD)";
+		if (passMarks() == null)
+			return "the four pdl.liveness.pass.* marks are not all set to a number above 0 and at most 1";
+		return null;
+	}
+
+	/** The pass marks, or null while any of the four is unset or not a usable number. */
+	CamDigiVerdict.PassMarks passMarks() {
+		Double liveness = mark(passLiveness);
+		Double faceDocument = mark(passFaceDocument);
+		Double faceMoi = mark(passFaceMoi);
+		Double info = mark(passInfo);
+		return liveness == null || faceDocument == null || faceMoi == null || info == null ? null
+				: new CamDigiVerdict.PassMarks(liveness, faceDocument, faceMoi, info);
+	}
+
+	/** Above 0 and at most 1. A mark of 0 would pass everyone, so it is no mark. */
+	private static Double mark(String s) {
+		if (isBlank(s))
+			return null;
+		try {
+			double v = Double.parseDouble(s.trim());
+			return v > 0 && v <= 1 ? v : null;
+		} catch (NumberFormatException e) {
+			return null;
+		}
+	}
+
+	/** Says once, at start-up, how the step is set up; loudly if it is on and cannot run. */
+	@jakarta.annotation.PostConstruct
+	void reportSetup() {
+		if (!enabled)
+			return;
+		if (mock) {
+			log.warn("Liveness: the MOCK is on. Every capture passes without CamDigi.");
+			return;
+		}
+		String why = notReadyBecause();
+		if (why != null)
+			log.error("Liveness: switched on, but it cannot run: {}. No customer is asked for a face check "
+					+ "until that is set.", why);
+		else
+			log.info("Liveness: on. Movements {} ({} per challenge), pass marks {}", pool(), actionsPerChallenge,
+					passMarks());
 	}
 
 	/**
@@ -336,10 +438,11 @@ public class PdlIdentityVerificationService {
 		boolean required = enabled && requiredForApproval;
 		if (shown == null)
 			return new IdentityVerificationSummary(enabled, required, "NOT_DONE", 0, null, null, null, null, null,
-					false);
+					false, null, null, null, null, null);
 		return new IdentityVerificationSummary(enabled, required, shown.getStatus().name(), submitted.size(),
 				shown.getSubmittedAt(), shown.getActions(), shown.getSbfError(), shown.getSbfMessage(),
-				shown.getErrorKind(), shown.isMock());
+				shown.getErrorKind(), shown.isMock(), shown.getLivenessScore(), shown.getFaceDocumentScore(),
+				shown.getFaceMoiScore(), shown.getInfoScore(), shown.getIncorrectFields());
 	}
 
 	// ------------------------------------------------------------------ helpers
@@ -349,6 +452,30 @@ public class PdlIdentityVerificationService {
 				PdlIdentityVerificationStatusEnum.PASSED, false)
 				|| (mock && attempts.existsByAccountRequestIdAndStatusAndMock(accountRequestId,
 						PdlIdentityVerificationStatusEnum.PASSED, true));
+	}
+
+	private static final String REFERRED_MESSAGE = "We could not match your details. Our team will check them "
+			+ "when they review your request.";
+
+	/**
+	 * True when CamDigi's last answer faulted what was submitted with the
+	 * capture, the details or the ID card photo, and that has not changed
+	 * since. Another capture would get the same answer, at the customer's
+	 * trouble and possibly SBF's cost. Once the record is corrected, a new
+	 * check may be asked for.
+	 */
+	private boolean referred(int accountRequestId, PdlPersonalInfo pi) {
+		for (PdlIdentityVerification v : attempts.findByAccountRequestIdOrderByIdDesc(accountRequestId)) {
+			if (v.getSubmittedAt() == null || v.getStatus() == PdlIdentityVerificationStatusEnum.ERROR)
+				continue; // an open challenge, or an attempt CamDigi never judged
+			if (v.getStatus() != PdlIdentityVerificationStatusEnum.FAILED
+					|| !CamDigiVerdict.NO_RETAKE.contains(v.getErrorKind()))
+				return false; // the latest judgement is one a retake can change
+			Instant judged = v.getCompletedAt() != null ? v.getCompletedAt() : v.getSubmittedAt();
+			Instant corrected = pi == null ? null : pi.getUpdatedAt();
+			return corrected == null || !corrected.isAfter(judged);
+		}
+		return false;
 	}
 
 	/**
@@ -385,8 +512,9 @@ public class PdlIdentityVerificationService {
 				row.getSbfError() == null ? "-" : row.getSbfError());
 		return switch (outcome) {
 		case PASSED -> result(PASSED, "Your identity has been verified.", attemptsLeft);
-		case FAILED -> result(FAILED, "We could not verify you. Please try again in good light, with your "
-				+ "face inside the frame.", attemptsLeft);
+		case FAILED -> CamDigiVerdict.NO_RETAKE.contains(errorKind) ? result(REFERRED, REFERRED_MESSAGE, 0)
+				: result(FAILED, "We could not verify you. Please try again in good light, with your "
+						+ "face inside the frame.", attemptsLeft);
 		default -> result(ERROR, "We could not complete the check right now. Please try again in a few "
 				+ "minutes.", attemptsLeft);
 		};
@@ -427,10 +555,20 @@ public class PdlIdentityVerificationService {
 		return Base64.getUrlEncoder().withoutPadding().encodeToString(b);
 	}
 
-	/** A random selection from the configured pool, without repeats, in random order. */
+	/**
+	 * The configured movements CamDigi knows, by our names. A name it has no
+	 * code for is left out: asking the customer for it would send CamDigi a
+	 * list shorter than what was done in front of the camera.
+	 */
+	List<String> pool() {
+		return Arrays.stream(actionPool == null ? new String[0] : actionPool.split(","))
+				.map(s -> s.trim().toUpperCase(Locale.ROOT)).filter(s -> CamDigiAction.named(s).isPresent())
+				.distinct().toList();
+	}
+
+	/** A random selection from the pool, without repeats, in random order. */
 	List<String> sampleActions() {
-		List<String> pool = new ArrayList<>(Arrays.stream(actionPool == null ? new String[0] : actionPool.split(","))
-				.map(String::trim).filter(s -> !s.isEmpty()).distinct().toList());
+		List<String> pool = new ArrayList<>(pool());
 		Collections.shuffle(pool, random);
 		return List.copyOf(pool.subList(0, Math.max(0, Math.min(actionsPerChallenge, pool.size()))));
 	}

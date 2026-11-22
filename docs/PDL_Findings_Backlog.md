@@ -809,7 +809,8 @@ type.
 
 ### R1 — CamDigi NID image + liveness verification
 **Requested by SBF 2026-10-03 · re-requested 2026-10-27 · Stage 1 BUILT
-2026-10-27, behind `pdl.liveness.enabled=false` · Stage 2 waits on SBF**
+2026-10-27, behind `pdl.liveness.enabled=false` · Stage 2 BUILT 2026-11-22
+from CamDX's own document, still off · one real check on SBF UAT outstanding**
 
     POST /verified-info-idimage-liveness          tag: 18-CamDigi
     request   UserInfoLivenessRequest { actions[], doneBy, idImage, liveness, userInfo }
@@ -838,14 +839,64 @@ identity. `PdlIdentityVerificationService` has the detail.
   about who holds the phone. The app has a new front-camera screen
   (`pdl_liveness_page.dart`) with the capture behind a swappable interface.
 
-**Stage 2 waits on SBF** (questions drafted in
-`docs/SBF_UAT_Feedback_2026-10-27.md`, not yet sent): what `liveness` holds — a still, a video, or a vendor SDK
-package — the action names, the `userInfo` date and gender formats, what
-`data` and `error` mean (an info mismatch is not a face mismatch), retention,
-and whether the endpoint is provisioned at all — the CamDigi group returned 500s
-on 2026-08-27 and nobody has re-checked. Until then `classify()` is a
-fail-safe placeholder, and `CamDigiUserInfoMapper` holds the two format
-constants to change.
+**Stage 2, built 2026-11-22.** A tester reported that the step "does not
+allow the user to turn the face left or right". It could not: it showed each
+instruction for 1.8 seconds and then took one still photo. SBF had not
+answered the questions drafted on 2026-10-27, but CamDX publish CamDigi's own
+contract — "CamDigiKey KYC Verification API", release V2.1.0,
+<https://camdx.gov.kh/documents/files/CamDigiKey_KYC_Verification_API.pdf> —
+and its section 2.4 is the call SBF's gateway wraps. What it says, and what was
+built from it:
+
+| | Until 2026-11-22 | CamDX's document | Built |
+|---|---|---|---|
+| Capture | one still photo | `liveness`, base64; the error table speaks of an image or video | a recording of about 12 s: look straight, the movements at 3 s each with a countdown, look straight (`MovementVideoCapture`) |
+| Movements | none: the pool was empty | `actions`, codes `1` turn left, `2` turn right, `3` nod | all three, in an order that varies; our names to the app, CamDigi's codes to SBF (`CamDigiAction`) |
+| Dates | `dd/MM/yyyy` | `yyyy-MM-dd`; gender `M` or `F` | `CamDigiUserInfoMapper` |
+| Pass rule | any reply with `error: 0` | `error: 0` with `livenessScore`, `faceDocumentScore`, `faceMoiScore` and `userInfo.score`, each 0 to 1 | judged against pass marks, and kept (`CamDigiVerdict`, migration 010) |
+| Errors | any non-zero code failed | a table of codes, 400 to 507 | each mapped: a failure, an error, or not the customer's attempt |
+
+- **Pass marks have no default** (`pdl.liveness.pass.*`). The document gives
+  none, they are SBF's to choose, and one guessed too low verifies a stranger.
+  Switched on without all four, the step does not run: start-up logs an ERROR
+  and the app is told `NOT_REQUIRED`. With `required-for-approval` on as well,
+  nobody can be approved, which is the safe way for that to fail.
+- **`REFERRED`, a new outcome.** When what failed is not the capture — the
+  typed details do not match the registry (`INFO_MISMATCH`), the ID card is
+  not in it (`ID_NOT_FOUND`), or no face is found on the ID card photo
+  (`ID_IMAGE_UNREADABLE`) — another capture would be judged the same and may
+  be charged again. None is offered, and no further challenge is issued until
+  the personal record changes. The LPO sees the scores, the reason and the
+  fields CamDigi named.
+- **Left and right depend on the phone.** The camera plugin mirrors the front
+  camera's recording on iOS and not on Android (read from its source:
+  camera_avfoundation 0.9.23, camera_android_camerax 0.7.4), so one turn looks
+  opposite in the two. The app says which it sent and the backend picks the
+  code. Which of the two CamDigi reads "left" from is an assumption
+  (`CamDigiAction.CODES_DESCRIBE_UNMIRRORED`) until a real check is seen.
+- A call CamDigi turns away unprocessed (quota `420`, address `421`) is not
+  counted against the customer's five attempts.
+
+**Verified without SBF:** unit tests on both sides, and a local end-to-end run
+against a stand-in for the gateway on a throwaway copy of the dev database
+(2026-11-22): a low score fails, CamDX's example passes, a mismatch is
+referred and not asked again, quota costs no attempt, the LPO's review carries
+the scores. **Not verified, and only a real check on SBF's UAT can:**
+
+1. the recording's format and size — the document says only base64. The app
+   sends MP4, no sound, about 2 MB;
+2. that SBF's gateway passes `actions`, `liveness` and `userInfo` through as
+   they are, and its reply back;
+3. whose left CamDigi's "left" is;
+4. that the endpoint works at all — the CamDigi group returned 500s on
+   2026-08-27 and nobody has re-checked;
+5. recording on real phones: the tests use a stand-in camera.
+
+**To ask SBF** (note drafted 2026-11-22, for Makara to send): the recording
+format and size limit, the pass marks, whose left, and whether the capture
+may be kept. Until
+1 to 4 are seen and the pass marks are set, `pdl.liveness.enabled` stays
+`false`.
 
 ## Before first deployment
 
@@ -890,7 +941,13 @@ adds no data and is safe to run twice.
 
 ### D1f — the CamDigi switches
 `pdl.liveness.enabled` stays `false` until SBF has answered the R1 questions
-and a real capture has passed against their UAT. `pdl.liveness.mock` must be
+and a real capture has passed against their UAT. Setting it to `true` is not
+enough by itself: the four `pdl.liveness.pass.*` marks must be set too (SBF's
+figures), or the step stays off and start-up logs an ERROR saying so. Apply
+`docs/migrations/010_pdl_identity_scores.sql` **before** deploying any build
+from 2026-11-22 on, whether or not the step is switched on: the entity maps
+the new columns, SBF UAT runs with ddl-auto off, and without them the LPO's
+review of every account request fails. `pdl.liveness.mock` must be
 `false` everywhere but a developer's machine: it passes every capture. A mock
 pass stops counting once the mock is off, and the LPO sees it marked MOCK, but
 neither makes it safe to leave on. Set `required-for-approval` only after real

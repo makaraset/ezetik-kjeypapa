@@ -11,21 +11,22 @@ import com.ezetik.kjeypapa.pdl.payload.camdigi.VerifiedInfo;
 /**
  * CamDigi's {@code userInfo}, built from the identity the customer confirmed.
  *
- * <p>This is the <b>only</b> place SBF's date and gender formats live. Their
- * swagger types every field as a bare string, and {@link NidOcrService} throws
- * away the raw format their OCR returns, so nothing in our repository records
- * it. Until the Stage 0 probe (or SBF) settles it, the two constants below
- * send our own stored form. Change them here and nowhere else.
+ * <p>This is the <b>only</b> place CamDigi's date and gender formats live.
+ * SBF's swagger types every field as a bare string. The formats are from
+ * CamDX's own document ("CamDigiKey KYC Verification API", release V2.1.0):
+ * dates as {@code yyyy-MM-dd} and gender as {@code M} or {@code F}. Whether
+ * SBF's gateway passes them through as they are is not yet seen; if the first
+ * real check says otherwise, change them here and nowhere else.
  */
 public final class CamDigiUserInfoMapper {
 
 	private CamDigiUserInfoMapper() {
 	}
 
-	/** PLACEHOLDER until SBF confirms: our stored dd/MM/yyyy. */
-	static final DateTimeFormatter DATE_OUT = DateTimeFormatter.ofPattern("dd/MM/yyyy");
+	/** CamDigi's date format. We store dd/MM/yyyy, which it would not match. */
+	static final DateTimeFormatter DATE_OUT = DateTimeFormatter.ofPattern("yyyy-MM-dd");
 
-	/** PLACEHOLDER until SBF confirms: our stored M / F. */
+	/** CamDigi takes M or F, which is how we store it. */
 	static String gender(String stored) {
 		return trim(stored);
 	}

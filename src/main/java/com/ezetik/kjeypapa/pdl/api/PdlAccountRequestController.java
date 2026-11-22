@@ -82,6 +82,7 @@ public class PdlAccountRequestController {
 	public ResponseEntity<Message<LivenessResultResponse>> livenessSubmit(
 			@RequestBody(required = false) LivenessSubmitRequest body, HttpServletRequest http) {
 		return verification.submit(body == null ? null : body.challengeId(), body == null ? null : body.liveness(),
-				body == null ? null : body.mimeType(), ClientAddress.of(http, trustedProxies));
+				body == null ? null : body.mimeType(), body != null && Boolean.TRUE.equals(body.mirrored()),
+				ClientAddress.of(http, trustedProxies));
 	}
 }
