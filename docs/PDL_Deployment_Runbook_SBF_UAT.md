@@ -568,6 +568,77 @@ tag, with the time in it, so it cannot overwrite the first one's image.
 
 **Not checked:** no signed-in call was made on UAT.
 
+## 6g. Deployed — 2026-11-26
+
+Backend `f9d3348` is live on `10.32.8.99`. Docker reports it **healthy**, with
+0 restarts and a 17.1 s boot. It brings `48762c3..f9d3348`: the face check
+(CamDigi liveness) now follows CamDX's own document, "CamDigiKey KYC
+Verification API", release V2.1.0, section 2.4:
+- the movements go to CamDigi as its codes (1 turn left, 2 turn right, 3 nod),
+  with left and right swapped when the app says its recording is mirrored;
+- `error: 0` is no longer a pass by itself. The reply's four scores are judged
+  against `pdl.liveness.pass.*` and kept with each attempt, where the LPO sees
+  them;
+- an attempt a retake cannot help ends as `REFERRED`: the typed details do not
+  match the registry's, the ID is not in it, or the ID card image shows no face.
+
+**The step stays off on UAT.** The host sets no `pdl.liveness.*`, so the code
+defaults apply and `enabled` is `false`. The pass marks are empty on purpose,
+because they are SBF's to choose. Even switched on, the step would not run
+until they are set. Testers see no change.
+
+| | |
+|---|---|
+| Backup taken first | `/root/backups/kjey_papa_db-pre010-20261126-074411.dump`: the `pdl_identity_verification` table, `pg_restore --list` verified |
+| `010` | added five nullable columns to `pdl_identity_verification`, 19 to 24. The table held no rows before or after: the step has never run on UAT. Its 24 columns now equal the entity's, `DateAudit`'s two included |
+| `.env` | unchanged since 2026-11-06 |
+| Flags | unchanged: `ddl-auto` `none` · `LOS_MOCK_ENABLED` `false` in compose · webhook auth `true` · liveness all `false` |
+| Rollback image | `kjeypapa-api:rollback-20261126`, the `48762c3` build (`e0a80588b127`) |
+| Previous source | `src.prev-20261126-0745` and `pom.xml.prev-20261126-0745` in `/opt/kjeypapa` |
+| Old container's log | `/opt/kjeypapa/logs/api-20261126-0745.log`: 3,320 lines, the week `48762c3` ran |
+| Build log | `/opt/kjeypapa-staging/deploy-f9d3348-20261126-0745.log` |
+| Downtime | about 20 s; the old container served until the image was built |
+| Errors since boot | none, and only the five framework WARNs every boot prints. One of them ends "to ERROR", so a plain search for ERROR counts it |
+
+Checked straight to the host and through the public URL, with the same
+results on both:
+
+| Probe | Before, `48762c3` | After, `f9d3348` |
+|---|---|---|
+| `GET /api/v1/pdl/dictionary/version` | 200 | 200 |
+| `POST /api/v1/pdl/account-request/status`, a made-up username | 200 `NOT_FOUND` | 200 `NOT_FOUND` |
+| `POST …/account-request/liveness/challenge`, an empty body | 200 `NOT_REQUIRED` | 200 `NOT_REQUIRED` |
+| `POST …/admin/account-requests/999999/decision`, no token | 403 | 403 |
+| `POST /api/v1/pdl/los/approved`, no header | 401 | 401 |
+| `/v3/api-docs`: paths | 135 | 135 |
+
+Swagger on UAT now shows the fields `f9d3348` added: `mirrored` on
+`LivenessSubmitRequest`, and the four scores and `incorrectFields` on
+`IdentityVerificationSummary`. So the new build is the one serving.
+
+The challenge probe answers before it reads anything, so it shows only that the
+step is still off. That 010 and the entity agree rests on the column comparison
+above: every call that reads this table needs a sign-in.
+
+**How it was done.** As in 6e:
+- staged with `git archive f9d3348 pom.xml src docs/migrations/010_pdl_identity_scores.sql`
+  into `release-f9d3348`; its 310 files' checksums equal the commit's;
+- the `pre010` backup and the migration ran at 07:44 UTC while `48762c3`
+  served. The old build ignores the new columns, and the first three probes
+  gave the same answers after the migration;
+- `swap-release.sh f9d3348 20261126-0745` under `setsid nohup`, as in 6f.
+
+**Not checked:** no signed-in call was made, and no face check was run, since
+the step is off.
+
+**Still to do before the step is switched on:**
+- SBF choose the four pass marks.
+- One real check on UAT, with the VPN, a real ID card and a phone build, to
+  settle what CamDX's document leaves open: whether the recording's format and
+  size are accepted, whether SBF's gateway passes the fields through, whose left
+  "left" is, and whether the endpoint answers at all. It gave 500s on
+  2026-08-27.
+
 ## 7. Verify after deploy
 
 1. `docker compose ps` — healthy, not just running.
